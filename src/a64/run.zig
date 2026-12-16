@@ -112,6 +112,7 @@ pub fn cpuInit(cpu: *Cpu) void {
     kwemu.cpuInit(cpu);
     cpu.priv.a64.isa = c.implemented;
     tier.epochInit(cpu);
+    if (c.smp) tier.registerAtomicStep(@intFromPtr(&kw_host_atomic_step));
 }
 
 pub fn setIsa(cpu: *Cpu, isa: u64) u64 {
@@ -198,6 +199,37 @@ fn kw_set_isa(cpu: *Cpu, isa: u64) callconv(.c) u64 {
 fn kw_host_reset(cpu: *Cpu) callconv(.c) void {
     kwemu.hostReset(cpu);
     tier.epochInit(cpu);
+    if (c.smp) tier.registerAtomicStep(@intFromPtr(&kw_host_atomic_step));
+}
+
+// One A64 atomic instruction for an external execution tier. Keep the same
+// reservation, ISA gates, permission checks, and pair lock as kw_run without
+// looking up or decoding an interpreter block. Fetch via the exec TLB, so
+// concurrent code changes are checked before an operation can take effect.
+noinline fn kw_host_atomic_step(cpu: *Cpu, regs: *Regs, insn: u32) callconv(.c) u32 {
+    if (cpu.budget == 0) return tier.stopEvent(cpu, .budget, .budget, 0);
+    if (cpu.irq_pending) |p| if (p.* != 0) return tier.stopEvent(cpu, .interrupt, .entry, 0);
+    if (regs.pc & 3 != 0) return event(cpu, .misaligned, 0, regs.pc, 0);
+    const word = cpu.fetch(regs.pc) catch return event(cpu, .fault, cpu.priv.fault_access, cpu.priv.fault_addr, 0);
+    if (word != insn) return run(cpu, regs);
+    const s: c.St = .{ .r = regs, .h = &cpu.priv.hart, .m = cpu };
+    const e = (if (word & 0xfffff0ff == 0xd503305f)
+        branch.exec(s, word)
+    else if (word & 0x3f000000 == 0x08000000)
+        @import("excl.zig").exec(s, word)
+    else if (word & 0x3f200c00 == 0x38200000)
+        @import("lse.zig").atomicOp(s, word)
+    else
+        return run(cpu, regs)) catch {
+        cpu.priv.smc = 0;
+        return event(cpu, .fault, cpu.priv.fault_access, cpu.priv.fault_addr, 0);
+    };
+    if (e == .trap) return tier.trapEvent(cpu, regs);
+    cpu.priv.smc = 0;
+    regs.pc +%= 4;
+    cpu.budget -= 1;
+    cpu.icount +%= 1;
+    return tier.stopEvent(cpu, .budget, .budget, 0);
 }
 
 fn kw_host_code_epoch_address() callconv(.c) usize {

@@ -477,13 +477,15 @@ pub const Cpu = extern struct {
     /// two exec-TLB ways of va's own page. No permission check and no fault
     /// (an unmapped va has no decoded code that could still be trusted: its
     /// unmap was flushed).
-    pub fn icInvalidate(self: *Cpu, va: u64) void {
+    /// Invalidate local decoded code and return the affected linear page.
+    pub fn icInvalidate(self: *Cpu, va: u64) ?u64 {
         gx(self, Gx.ic_inval, 1);
         const vpn = va >> page_shift;
         for (self.priv.tlb_x[2 * @as(usize, @intCast(vpn & (tlb_n - 1))) ..][0..2]) |*e| {
             if (e.tag == vpn and e.gen != 0) e.gen = self.newGen();
         }
-        if (self.hostPageOf(va)) |page| {
+        const host_page = self.hostPageOf(va);
+        if (host_page) |page| {
             if (self.isMarked(page)) {
                 for (&self.priv.tlb_x) |*e| {
                     if (e.gen != 0 and e.tag != invalid_tag and (e.tag << page_shift) +% e.add == page) e.gen = self.newGen();
@@ -491,6 +493,7 @@ pub const Cpu = extern struct {
             }
         }
         self.priv.smc = 1;
+        return host_page;
     }
 
     /// Host address of the page mapped at `va` (any permission), without a

@@ -148,8 +148,7 @@ pub fn pcAt(cpu: *Cpu, b: *const Block, k: usize) u64 {
 // Several CPUs (an SMP kernel, each CPU with its own struct kw_cpu): a store
 // by one CPU is not seen by another's tracking. On hardware IC IVAU is
 // broadcast to the inner-shareable domain. Here it bumps `code_epoch`, the
-// one word of kwemu's static data besides excl.zig's pair_lock (all CPU
-// threads share the linear memory), and every CPU compares the epoch with
+// broadcast counter in shared linear memory, and every CPU compares it with
 // the one it last saw at each kw_run entry (every exception return) and at
 // every block end, where it also polls *irq_pending; on a change it retires
 // all its exec-TLB generations (each block is revalidated against memory
@@ -164,9 +163,38 @@ pub fn pcAt(cpu: *Cpu, b: *const Block, k: usize) u64 {
 /// unit tests (two struct kw_cpu on one memory, one thread).
 pub const multi_cpu = c.smp or builtin.is_test;
 
-/// The epoch has two cache lines' worth of bytes to itself (128 on Apple's
-/// cores), so that polling it never waits for a neighbour's writer.
-var code_epoch: extern struct { v: u64 align(128) = 0, pad: [120]u8 = @splat(0) } = .{};
+// Layout exported by kw_host_code_epoch_address. Offset 8 was zero in
+// the counter-only layout. The external Go tier checks this version before
+// reading the journal at offset 128. Keep records and the writer lock off
+// the cache line polled by guest CPUs at block boundaries.
+const code_journal_size = 512;
+const code_page_bits = 24;
+const unknown_code_page: u64 = (1 << code_page_bits) - 1;
+var code_epoch: extern struct {
+    v: u64 align(128) = 0,
+    journal_version: u64 = 0x4b57434f44450001,
+    // The table index of the host's optional single-instruction atomic entry.
+    atomic_abi: u64 = 0,
+    atomic_slot: u64 = 0,
+    pad: [96]u8 = @splat(0),
+    pages: [code_journal_size]u64 = @splat(0),
+    writer: u32 align(128) = 0,
+} = .{};
+
+/// Publish the linear page with its epoch in a single atomic record. Serialize
+/// writers so a poll seeing epoch N can read every record through N, unless
+/// a later writer reused a slot (the encoded epoch detects that).
+fn publishCodeInvalidation(page: ?u64) u64 {
+    while (@cmpxchgWeak(u32, &code_epoch.writer, 0, 1, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+    defer @atomicStore(u32, &code_epoch.writer, 0, .release);
+    const old = @atomicLoad(u64, &code_epoch.v, .monotonic);
+    const next = old +% 1;
+    const index = if (page) |addr| addr >> 12 else unknown_code_page;
+    const record = (next << code_page_bits) | @min(index, unknown_code_page);
+    @atomicStore(u64, &code_epoch.pages[next & (code_journal_size - 1)], record, .release);
+    @atomicStore(u64, &code_epoch.v, next, .release);
+    return old;
+}
 
 /// A plain load, not an atomic one: every CPU polls this one word at every
 /// block end, and JavaScriptCore runs a wasm atomic load as a
@@ -182,6 +210,12 @@ inline fn epochNow() u64 {
 /// The shared IC IVAU epoch used by an external SMP execution tier.
 pub fn codeEpochAddress() usize {
     return @intFromPtr(&code_epoch.v);
+}
+
+/// Publish the atomic entry through the existing host metadata export.
+pub fn registerAtomicStep(slot: usize) void {
+    @atomicStore(u64, &code_epoch.atomic_slot, slot, .monotonic);
+    @atomicStore(u64, &code_epoch.atomic_abi, 0x4b5741544f4d0001, .release);
 }
 
 /// Called by kw_cpu_init and kw_host_reset: this CPU has seen every change
@@ -215,12 +249,12 @@ pub inline fn quiet(cpu: *Cpu) bool {
 
 /// IC IVAU of `va` (branch.icIvau, the reference and `generic` ops alike).
 pub fn icIvau(cpu: *Cpu, va: u64) void {
+    const page = cpu.icInvalidate(va);
     if (multi_cpu) {
-        const old = @atomicRmw(u64, &code_epoch.v, .Add, 1, .seq_cst);
-        // This CPU is current if it was before: it invalidates here.
+        const old = publishCodeInvalidation(page);
+        // This CPU is current if it was before: it invalidated locally above.
         if (old == cpu.priv.a64.seen_epoch) cpu.priv.a64.seen_epoch = old +% 1;
     }
-    cpu.icInvalidate(va);
 }
 
 // ---- run -----------------------------------------------------------------------
