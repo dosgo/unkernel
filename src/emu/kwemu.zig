@@ -469,6 +469,28 @@ pub const Cpu = extern struct {
         }
     }
 
+    fn compareCodePages(a: u32, b: u32) std.math.Order {
+        return std.math.order(a, b);
+    }
+
+    /// Retire every alias of the sorted linear page numbers in one pass.
+    /// A generation mismatch also invalidates checks cached by a JIT region.
+    pub fn retireCodePages(self: *Cpu, pages: []const u32) void {
+        if (pages.len == 1) {
+            self.unmarkPage(@as(u64, pages[0]) << page_shift);
+            return;
+        }
+        for (&self.priv.tlb_x) |*e| {
+            if (e.gen == 0 or e.tag == invalid_tag) continue;
+            const page = ((e.tag << page_shift) +% e.add) >> page_shift;
+            if (page <= std.math.maxInt(u32) and
+                std.sort.binarySearch(u32, pages, @as(u32, @intCast(page)), compareCodePages) != null)
+            {
+                e.gen = self.newGen();
+            }
+        }
+    }
+
     /// A64 IC IVAU (by VA, to the point of unification; the I-cache is PIPT
     /// as CTR_EL0 says): retire the generations of every exec mapping of
     /// the physical page that holds `va`, and end the running block

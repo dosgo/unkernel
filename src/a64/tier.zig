@@ -150,9 +150,9 @@ pub fn pcAt(cpu: *Cpu, b: *const Block, k: usize) u64 {
 // broadcast to the inner-shareable domain. Here it bumps `code_epoch`, the
 // broadcast counter in shared linear memory, and every CPU compares it with
 // the one it last saw at each kw_run entry (every exception return) and at
-// every block end, where it also polls *irq_pending; on a change it retires
-// all its exec-TLB generations (each block is revalidated against memory
-// before it runs again). Guarantee: once IC IVAU has retired on one CPU,
+// every block end, where it also polls *irq_pending. It retires the exec-TLB
+// generations of the pages recorded since its last poll; an incomplete
+// journal retires all generations. Guarantee: once IC IVAU retires on one CPU,
 // every other CPU runs the new instructions from its next block boundary
 // on, that is within 64 instructions (or at once if it is not in kw_run),
 // without an ISB of its own; that is stronger than the architecture asks
@@ -226,8 +226,7 @@ pub fn epochInit(cpu: *Cpu) void {
     cpu.priv.a64.epoch_ptr = @intFromPtr(&code_epoch.v);
 }
 
-/// Retire everything if another CPU invalidated code since this one last
-/// looked; true if it did.
+/// Catch up with another CPU's invalidations; true if the epoch changed.
 inline fn epochCheck(cpu: *Cpu) bool {
     if (!multi_cpu) return false;
     const e = epochNow();
@@ -236,8 +235,34 @@ inline fn epochCheck(cpu: *Cpu) bool {
     return true;
 }
 noinline fn epochCatchUp(cpu: *Cpu, e: u64) void {
+    const seen = cpu.priv.a64.seen_epoch;
+    if (!retireJournalPages(cpu, seen, e)) cpu.retireAll();
     cpu.priv.a64.seen_epoch = e;
-    cpu.retireAll();
+}
+
+fn retireJournalPages(cpu: *Cpu, seen: u64, end: u64) bool {
+    if (end < seen or end - seen > code_journal_size or end >> (64 - code_page_bits) != 0) return false;
+    var pages: [code_journal_size]u32 = undefined;
+    var n: usize = 0;
+    var last = unknown_code_page;
+    var seq = seen;
+    while (seq < end) {
+        seq += 1;
+        const record = @atomicLoad(u64, &code_epoch.pages[seq & (code_journal_size - 1)], .acquire);
+        const page = record & unknown_code_page;
+        if (record >> code_page_bits != seq or page == unknown_code_page) return false;
+        if (page == last) continue;
+        last = page;
+        // A page whose mark was evicted had its generations retired.
+        // Unmarked code cannot enter or chain without revalidation.
+        if (!cpu.isMarked(page << 12)) continue;
+        pages[n] = @intCast(page);
+        n += 1;
+    }
+    if (n == 0) return true;
+    std.sort.heap(u32, pages[0..n], {}, std.sort.asc(u32));
+    cpu.retireCodePages(pages[0..n]);
+    return true;
 }
 
 /// No interrupt pending and no code changed by another CPU (the poll at a

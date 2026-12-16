@@ -711,6 +711,70 @@ test "a64 tier: IC IVAU on another CPU makes this CPU's decoded code stale (code
     try t.expectEqual(@as(u64, 7), try go(&m));
 }
 
+test "a64 tier: remote IC IVAU only retires affected pages and their aliases" {
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    // The journal stores linear page numbers up to 64 GiB. The native
+    // harness's host pointers can be wider, unlike the Wasm kernel's.
+
+    const other = try m.newCpu();
+    defer m.freeCpu(other);
+    const target = 0x10000;
+    const alias = 0x20000;
+    const keep = 0x30000;
+    const second = 0x40000;
+    const pa = m.frame();
+    m.map(target, pa, R | W | X);
+    m.map(alias, pa, R | X);
+    if (@as(u64, @intFromPtr(m.at(target).ptr)) >= 1 << 36) return error.SkipZigTest;
+    m.code(keep, &.{ A.movz(0, 2, 0), A.svc });
+    m.code(second, &.{ A.movz(0, 4, 0), A.svc });
+    other.flushAll();
+
+    const prepare = [_]u32{ A.movz(0, 1, 0), A.svc };
+    @memcpy(m.at(target)[0..8], std.mem.sliceAsBytes(&prepare));
+    for ([_]u64{ target, alias, keep, second }) |pc| {
+        m.regs.pc = pc;
+        try expectEv(&m, mach.EV_SYSCALL, m.run(100));
+    }
+
+    const target_gen = m.cpu.execGenOf(target);
+    const alias_gen = m.cpu.execGenOf(alias);
+    const keep_gen = m.cpu.execGenOf(keep);
+    const second_gen = m.cpu.execGenOf(second);
+    const changed = [_]u32{ A.movz(0, 3, 0), A.svc };
+    @memcpy(m.at(target)[0..8], std.mem.sliceAsBytes(&changed));
+    tier.icIvau(other, target);
+    tier.icIvau(other, target + 4);
+    tier.icIvau(other, second);
+
+    m.regs.pc = keep;
+    try expectEv(&m, mach.EV_SYSCALL, m.run(100));
+    try t.expectEqual(@as(u64, 2), m.regs.x[0]);
+    try t.expectEqual(keep_gen, m.cpu.execGenOf(keep));
+    try t.expect(m.cpu.execGenOf(target) != target_gen);
+    try t.expect(m.cpu.execGenOf(alias) != alias_gen);
+    try t.expect(m.cpu.execGenOf(second) != second_gen);
+    for ([_]u64{ target, alias }) |pc| {
+        m.regs.pc = pc;
+        try expectEv(&m, mach.EV_SYSCALL, m.run(100));
+        try t.expectEqual(@as(u64, 3), m.regs.x[0]);
+    }
+
+    // An unknown page needs the conservative path.
+    tier.icIvau(other, 0x50000);
+    m.regs.pc = keep;
+    try expectEv(&m, mach.EV_SYSCALL, m.run(100));
+    const after_unknown = m.cpu.execGenOf(keep);
+    try t.expect(after_unknown != keep_gen);
+
+    // A sleeping CPU can fall behind the bounded journal.
+    for (0..513) |_| tier.icIvau(other, target);
+    m.regs.pc = keep;
+    try expectEv(&m, mach.EV_SYSCALL, m.run(100));
+    try t.expect(m.cpu.execGenOf(keep) != after_unknown);
+}
+
 test "a64 tier: IC IVAU on another CPU reaches a CPU inside kw_run at its next block boundary" {
     // Needs host threads (not in the wasm64 unit tests).
     if (@import("builtin").single_threaded) return error.SkipZigTest else return crossCpuInsideRun();

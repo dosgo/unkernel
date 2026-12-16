@@ -146,10 +146,12 @@ decoded code, the common case of new code) and ends the running block.
 
 **Several CPUs.** Each has its own `struct kw_cpu`, so another CPU's
 store is not tracked here. IC IVAU therefore also bumps `code_epoch`, a
-u64 in kwemu's static data (shared by all CPU threads; seq_cst atomic).
+u64 in kwemu's static data (published atomically to all CPU threads).
 Every CPU compares it with the epoch it last saw at kw_run entry and at
 every block end (beside the `*irq_pending` poll; compiled code polls it
-too) and on a change retires all its generations. Guarantee: once IC IVAU
+too). On a change it consumes the shared page journal, retiring entries
+that map an affected linear page. An unknown page or an overwritten or
+incomplete journal requires a full retire. Guarantee: once IC IVAU
 has retired on one CPU, every other CPU runs the new instructions from
 its next block boundary (at most 64 instructions later), no ISB needed
 there. The epoch exists only in atomics builds and the unit tests (two
@@ -157,8 +159,9 @@ there. The epoch exists only in atomics builds and the unit tests (two
 plain load per block end (not an atomic one: JavaScriptCore runs a wasm
 atomic load as a read-modify-write, and every CPU polling the one word
 that way ran user code on 4 CPUs at 0.35x of one, iPhone 15 Pro,
-2026-11-23; the word has 128 bytes to itself), and a full retire (512 exec-TLB entries, then
-one compare of raw words per block used again) per observed bump.
+2026-11-23; the word shares its cache line with immutable or boot
+metadata only). Catch-up checks page marks and scans the exec TLB once
+when any of the changed pages has trusted code.
 
 Alternatives not taken: checking the epoch only at ISB and kw_run entry
 (what the architecture requires) lets a user loop without ISB keep stale
