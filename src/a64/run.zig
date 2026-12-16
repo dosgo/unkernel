@@ -135,6 +135,7 @@ pub fn exportAbi() void {
     @export(&kw_isa_supported, .{ .name = "kw_isa_supported" });
     @export(&kw_set_isa, .{ .name = "kw_set_isa" });
     @export(&kw_host_reset, .{ .name = "kw_host_reset" });
+    if (c.smp) @export(&kw_host_code_epoch_address, .{ .name = "kw_host_code_epoch_address" });
     // Not part of the ABI: the reference loop for differential tests (the
     // harness's --lockstep and --ref), where the last interrupt or budget
     // stop was seen (the kernel's profiler), and the counters of a -Dkwemu-stats
@@ -169,16 +170,17 @@ fn kw_debug_stats(cpu: *Cpu, out: *kwemu.Stats) callconv(.c) void {
 fn kw_cpu_init(cpu: *Cpu) callconv(.c) void {
     cpuInit(cpu);
 }
-fn kw_run(cpu: *Cpu, regs: *Regs) callconv(.c) u32 {
+// The host can replace this call through the generated wasm function table.
+noinline fn kw_run(cpu: *Cpu, regs: *Regs) callconv(.c) u32 {
     return run(cpu, regs);
 }
-fn kw_set_pgd(cpu: *Cpu, pgd: u64) callconv(.c) void {
+noinline fn kw_set_pgd(cpu: *Cpu, pgd: u64) callconv(.c) void {
     kwemu.setPgd(cpu, pgd);
 }
-fn kw_flush_tlb_all(cpu: *Cpu) callconv(.c) void {
+noinline fn kw_flush_tlb_all(cpu: *Cpu) callconv(.c) void {
     cpu.flushAll();
 }
-fn kw_flush_tlb_range(cpu: *Cpu, start: u64, end: u64) callconv(.c) void {
+noinline fn kw_flush_tlb_range(cpu: *Cpu, start: u64, end: u64) callconv(.c) void {
     cpu.flushRange(start, end);
 }
 fn kw_clear_reservation(cpu: *Cpu) callconv(.c) void {
@@ -196,4 +198,8 @@ fn kw_set_isa(cpu: *Cpu, isa: u64) callconv(.c) u64 {
 fn kw_host_reset(cpu: *Cpu) callconv(.c) void {
     kwemu.hostReset(cpu);
     tier.epochInit(cpu);
+}
+
+fn kw_host_code_epoch_address() callconv(.c) usize {
+    return tier.codeEpochAddress();
 }

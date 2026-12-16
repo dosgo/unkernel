@@ -424,7 +424,7 @@ find_wasm_opt() {
 # them JSPI) are unchanged. Fetches the pinned Binaryen if there is no wasm-opt.
 # $1: the kernel build output (default KOUT).
 lower_kernel() {
-	local k="${1:-$kout}" wasm_opt
+	local k="${1:-$kout}" wasm_opt keep_hooks=()
 	wasm_opt="$(find_wasm_opt)"
 	[ -n "$wasm_opt" ] || { fetch_binaryen && wasm_opt="$(find_wasm_opt)"; } || true
 	if [ -z "$wasm_opt" ]; then
@@ -442,7 +442,12 @@ lower_kernel() {
 	# covers releases where they were separate passes. -O2 then optimizes
 	# the lowered module (about 4% smaller and as much faster on shell
 	# commands; -O3 was no faster).
-	"$wasm_opt" "$k/vmlinux" -g --memory64-lowering --table64-lowering -O2 -o "$k/vmlinux32.wasm.tmp"
+	if [ "$k" = "$kout_smp" ]; then
+		# Keep the guest CPU call sites that the Go host can redirect.
+		keep_hooks=(--no-inline=kw_run --no-inline=kw_set_pgd
+			--no-inline=kw_flush_tlb_all --no-inline=kw_flush_tlb_range)
+	fi
+	"$wasm_opt" "$k/vmlinux" -g --memory64-lowering --table64-lowering "${keep_hooks[@]}" -O2 -o "$k/vmlinux32.wasm.tmp"
 	mv "$k/vmlinux32.wasm.tmp" "$k/vmlinux32.wasm"
 	echo "kernel (32-bit memory): $k/vmlinux32.wasm ($("$wasm_opt" --version))"
 }

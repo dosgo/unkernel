@@ -179,6 +179,11 @@ inline fn epochNow() u64 {
     return @as(*const volatile u64, &code_epoch.v).*;
 }
 
+/// The shared IC IVAU epoch used by an external SMP execution tier.
+pub fn codeEpochAddress() usize {
+    return @intFromPtr(&code_epoch.v);
+}
+
 /// Called by kw_cpu_init and kw_host_reset: this CPU has seen every change
 /// so far; compiled code finds the epoch through a64.epoch_ptr.
 pub fn epochInit(cpu: *Cpu) void {
